@@ -8,19 +8,54 @@ import torch.nn as nn
 
 
 class EMA:
-    def __init__(self, model: nn.Module, decay: float = 0.9999):
+    def __init__(self, model: nn.Module, decay: float = 0.999, warmup: bool = True):
         self.decay = decay
+        self.warmup = warmup
+        self.num_updates = 0
         raw = model.module if hasattr(model, "module") else model
         self.model = copy.deepcopy(raw).eval().requires_grad_(False)
+        self._src_ref: nn.Module | None = None
+        self._ema_float: list[torch.Tensor] = []
+        self._src_float: list[torch.Tensor] = []
+        self._ema_other: list[torch.Tensor] = []
+        self._src_other: list[torch.Tensor] = []
+        self._bind(model)
+
+    def _bind(self, model: nn.Module) -> None:
+        raw = model.module if hasattr(model, "module") else model
+        if self._src_ref is raw:
+            return
+        src_sd = raw.state_dict()
+        ema_sd = self.model.state_dict()
+        self._ema_float, self._src_float = [], []
+        self._ema_other, self._src_other = [], []
+        for k, v in ema_sd.items():
+            sv = src_sd[k]
+            if v.dtype.is_floating_point and v.device == sv.device:
+                self._ema_float.append(v)
+                self._src_float.append(sv)
+            else:
+                self._ema_other.append(v)
+                self._src_other.append(sv)
+        self._src_ref = raw
 
     @torch.no_grad()
-    def update(self, model: nn.Module):
-        src = (model.module if hasattr(model, "module") else model).state_dict()
-        for k, v in self.model.state_dict().items():
+    def update(self, model: nn.Module, step: int | None = None):
+        self._bind(model)
+        self.num_updates = (self.num_updates + 1) if step is None else int(step)
+        decay = (
+            min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+            if self.warmup
+            else self.decay
+        )
+        weight = 1.0 - decay
+        if self._ema_float:
+            torch._foreach_lerp_(self._ema_float, self._src_float, weight)
+        for v, sv in zip(self._ema_other, self._src_other):
             if v.dtype.is_floating_point:
-                v.lerp_(src[k].to(v.device), 1 - self.decay)
+                v.lerp_(sv.to(v.device), weight)
             else:
-                v.copy_(src[k].to(v.device))
+                v.copy_(sv.to(v.device))
 
 
 # for inference

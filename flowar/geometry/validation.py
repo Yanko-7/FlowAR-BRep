@@ -15,7 +15,7 @@ class GeomValidationConfig:
     bbox_min_span: float = BBOX_THRESHOLD
     budget_edge: int = 1
     budget_loop: int = 1
-    budget_face: int = 20
+    budget_face: int = 1
     budget_total_face: int = 50
 
 

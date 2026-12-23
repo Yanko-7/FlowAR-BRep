@@ -46,15 +46,15 @@ def sample_next_text_token(logits, rng, temperature=1.0, top_k=None, top_p=None)
 
 @torch.inference_mode()
 def sample_next_geom_vec(diff_head, cond, num_sampling_steps=20, return_with_trajectory=False):
-    with torch.autocast(
-        device_type=cond.device.type,
-        dtype=cond.dtype,
-        enabled=cond.device.type == "cuda",
-    ):
-        if return_with_trajectory:
+    if return_with_trajectory:
+        with torch.autocast(
+            device_type=cond.device.type,
+            dtype=cond.dtype,
+            enabled=cond.device.type == "cuda",
+        ):
             return diff_head.sample_with_logprob(cond, num_sampling_steps=num_sampling_steps)
-        else:
-            return diff_head.sample(cond, num_sampling_steps=num_sampling_steps)
+    with torch.autocast(device_type=cond.device.type, enabled=False):
+        return diff_head.sample(cond, num_sampling_steps=num_sampling_steps)
 
 
 @dataclass
@@ -244,7 +244,7 @@ class Engine:
         )
 
     def _geometry(self, head, hidden, active, options, count):
-        vectors = torch.zeros(count, 1, head.ch_target, device=self.device, dtype=self.dtype)
+        vectors = torch.zeros(count, 1, head.ch_target, device=self.device, dtype=torch.float32)
         trajectory = None
         if active.any():
             sampled = sample_next_geom_vec(
@@ -252,10 +252,10 @@ class Engine:
             )
             if options.trajectory:
                 sampled, history, _ = sampled
-                history = torch.stack(history, dim=1).to(self.dtype)
+                history = torch.stack(history, dim=1).float()
                 trajectory = history.new_zeros(count, *history.shape[1:])
                 trajectory[active] = history
-            vectors[active] = sampled.to(self.dtype).unsqueeze(1)
+            vectors[active] = sampled.float().unsqueeze(1)
         return vectors, trajectory
 
     def _step(self, state, options, rng):

@@ -199,10 +199,10 @@ class _RejectionSession:
         self._ycur = len(self.seq)
         self._plen = len(self.seq)
         self._buf_surf = torch.zeros(
-            1, 1, self.model.config.surface_latent_dim, device=self.device, dtype=self.dtype
+            1, 1, self.model.config.surface_latent_dim, device=self.device, dtype=torch.float32
         )
         self._buf_curv = torch.zeros(
-            1, 1, self.model.config.curve_latent_dim, device=self.device, dtype=self.dtype
+            1, 1, self.model.config.curve_latent_dim, device=self.device, dtype=torch.float32
         )
         self._np_zero_surf = self._buf_surf.float().cpu().numpy()
         self._np_zero_curv = self._buf_curv.float().cpu().numpy()
@@ -320,7 +320,7 @@ class _RejectionSession:
             x = sample_next_geom_vec(
                 self.model.surface_diff_head, self.last_hidden[0, -1:], self.num_sampling_steps
             )
-            proposal.surface[0], proposal.token = (x.to(self.dtype), BRepTokenType.SURFACE_GEOM)
+            proposal.surface[0], proposal.token = (x.float(), BRepTokenType.SURFACE_GEOM)
             raw_surf = x.float().cpu().numpy().ravel()
             try:
                 _surf_ctrl = denormalize_points_with_bbox(
@@ -341,7 +341,7 @@ class _RejectionSession:
             x = sample_next_geom_vec(
                 self.model.curve_diff_head, self.last_hidden[0, -1:], self.num_sampling_steps
             )
-            proposal.curve[0], proposal.token = (x.to(self.dtype), BRepTokenType.CURVE_GEOM)
+            proposal.curve[0], proposal.token = (x.float(), BRepTokenType.CURVE_GEOM)
             raw = x.float().cpu().numpy().ravel()
             _curv_result = self._geom_ok_new(raw)
             if _curv_result != GeomCheckResult.OK:

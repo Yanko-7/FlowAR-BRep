@@ -236,7 +236,7 @@ class Attention(nn.Module):
                     cu_seqlens,
                     max_seqlen,
                     max_seqlen,
-                    dropout_p=0.1,
+                    dropout_p=0.1 if self.training else 0.0,
                     causal=True,
                 )
             elif cu_seqlens is not None:

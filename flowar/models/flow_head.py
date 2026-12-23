@@ -36,7 +36,8 @@ def _get_score_from_velocity(velocity, x, t):
 
 
 def _euler_maruyama_step(x, v, t, dt, cfg, cfg_mult):
-    with torch.amp.autocast("cuda", enabled=False):
+    with torch.amp.autocast(x.device.type, enabled=False):
+        x = x.to(torch.float32)
         v = v.to(torch.float32)
         if cfg_mult == 2:
             cond_v, uncond_v = torch.chunk(v, 2, dim=0)
@@ -48,7 +49,8 @@ def _euler_maruyama_step(x, v, t, dt, cfg, cfg_mult):
 
 
 def _euler_step(x, v, dt, cfg, cfg_mult):
-    with torch.amp.autocast("cuda", enabled=False):
+    with torch.amp.autocast(x.device.type, enabled=False):
+        x = x.to(torch.float32)
         v = v.to(torch.float32)
         if cfg_mult == 2:
             cond_v, uncond_v = torch.chunk(v, 2, dim=0)
@@ -72,40 +74,52 @@ def euler_maruyama(
     x_shape = list(c.shape)
     x_shape[0] = x_shape[0] // cfg_mult
     x_shape[-1] = input_dim
-    x = torch.randn(x_shape, device=c.device, dtype=c.dtype)
 
-    t_all = torch.linspace(0, 1 - last_step_size, num_sampling_steps + 1, device=c.device).to(
-        dtype=c.dtype
-    )
-    if time_shift != 1.0:
-        t_all = time_shift_func(t_all, time_shift)
-    dt = t_all[1:] - t_all[:-1]
+    net_dtype = torch.float32
+    if isinstance(forward_fn, nn.Module):
+        first_param = next(forward_fn.parameters(), None)
+        if first_param is not None:
+            net_dtype = first_param.dtype
 
-    t = torch.tensor(0.0, device=c.device, dtype=c.dtype)
-    t_batch = torch.zeros(c.shape[0], device=c.device, dtype=c.dtype)
+    with torch.amp.autocast(c.device.type, enabled=False):
+        c_net = c.to(dtype=net_dtype)
+        x = torch.randn(x_shape, device=c.device, dtype=torch.float32)
 
-    for i in range(num_sampling_steps):
-        t_batch[:] = t
+        t_all = torch.linspace(
+            0.0, 1.0 - last_step_size, num_sampling_steps + 1, device=c.device, dtype=torch.float32
+        )
+        if time_shift != 1.0:
+            t_all = time_shift_func(t_all, time_shift)
+        dt = t_all[1:] - t_all[:-1]
+
+        t = torch.tensor(0.0, device=c.device, dtype=torch.float32)
+        t_batch = torch.zeros(c.shape[0], device=c.device, dtype=torch.float32)
+
+        for i in range(num_sampling_steps):
+            t_batch.fill_(t)
+            combined = torch.cat([x] * cfg_mult, dim=0)
+            output = forward_fn(
+                combined.to(dtype=net_dtype), t_batch.to(dtype=net_dtype), c_net
+            ).float()
+            denom = 1.0 - t_batch.view(-1, 1)
+            if output.dim() == 3:
+                denom = denom.unsqueeze(-1)
+            v = (output - combined) / denom
+            x = _euler_maruyama_step(x, v, t, dt[i], cfg, cfg_mult)
+            t = t + dt[i]
+
+        t_batch.fill_(1.0 - last_step_size)
         combined = torch.cat([x] * cfg_mult, dim=0)
-        output = forward_fn(combined, t_batch, c)
-        denom = 1 - t_batch.view(-1, 1)
+        output = forward_fn(
+            combined.to(dtype=net_dtype), t_batch.to(dtype=net_dtype), c_net
+        ).float()
+        denom = 1.0 - t_batch.view(-1, 1)
         if output.dim() == 3:
             denom = denom.unsqueeze(-1)
         v = (output - combined) / denom
-        x = _euler_maruyama_step(x, v, t, dt[i], cfg, cfg_mult)
-        t = t + dt[i]
+        x = _euler_step(x, v, last_step_size, cfg, cfg_mult)
 
-    # last step: pure euler
-    t_batch[:] = 1 - last_step_size
-    combined = torch.cat([x] * cfg_mult, dim=0)
-    output = forward_fn(combined, t_batch, c)
-    denom = 1 - t_batch.view(-1, 1)
-    if output.dim() == 3:
-        denom = denom.unsqueeze(-1)
-    v = (output - combined) / denom
-    x = _euler_step(x, v, last_step_size, cfg, cfg_mult)
-
-    return torch.cat([x] * cfg_mult, dim=0)
+        return torch.cat([x] * cfg_mult, dim=0)
 
 
 def sde_step_forward_with_logprob(
@@ -375,27 +389,31 @@ class MlpDiffHead(nn.Module):
             num_ada_ln_blocks=depth_adaln,
         )
 
-    def forward(self, x, cond):
-        with torch.autocast(device_type="cuda", enabled=False):
+    def forward(self, x, cond, return_x_mse: bool = False):
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            cond = cond.float()
             with torch.no_grad():
                 if self.time_schedule == "logit_normal":
                     t = (
-                        torch.randn(x.shape[0], device=x.device) * self.P_std + self.P_mean
+                        torch.randn(x.shape[0], device=x.device, dtype=torch.float32) * self.P_std
+                        + self.P_mean
                     ).sigmoid()
                 else:
-                    t = torch.rand(x.shape[0], device=x.device)
+                    t = torch.rand(x.shape[0], device=x.device, dtype=torch.float32)
                 if self.time_shift != 1.0:
                     t = time_shift_func(t, self.time_shift)
                 e = torch.randn_like(x)
                 ti = t.view(-1, 1)
                 z = (1.0 - ti) * e + ti * x
-                v = (x - z) / (1 - ti).clamp_min(0.05)
+                v = (x - z) / (1.0 - ti).clamp_min(0.05)
 
-        x_pred = self.net(z, t, cond)
-        v_pred = (x_pred - z) / (1 - ti).clamp_min(0.05)
-
-        with torch.autocast(device_type="cuda", enabled=False):
-            loss = ((v - v_pred.float()) ** 2).mean(dim=-1)
+            x_pred = self.net(z, t, cond)
+            v_pred = (x_pred - z) / (1.0 - ti).clamp_min(0.05)
+            loss = ((v - v_pred) ** 2).mean(dim=-1)
+            if return_x_mse:
+                x_mse = ((x - x_pred) ** 2).mean(dim=-1)
+                return loss, x_mse
         return loss
 
     def sample(self, cond, cfg=1.0, num_sampling_steps=20):

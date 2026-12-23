@@ -98,6 +98,7 @@ def model_config(values: dict):
         "batch_mul": "diff_batch_mul",
         "surf_batch_mul": "diff_surface_batch_mul",
         "curv_batch_mul": "diff_curve_batch_mul",
+        "cond_dropout": "diff_cond_dropout",
     }
     result.update({new: values[old] for old, new in mapping.items() if old in values})
     if values.get("geom_repr") == "uvgrid":

@@ -1,8 +1,10 @@
 import argparse
 import json
 import os
+import random
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader
@@ -69,11 +71,13 @@ def train(args: argparse.Namespace, device: torch.device, rank: int, world_size:
         cond_caption_json=cond_caption_json,
         caption_dropout_prob=caption_dropout_prob,
         random_rotation_prob=getattr(args, "random_rotation_prob", 0.0),
+        z_rot_augment=getattr(args, "z_rot_augment", False),
         face_reorder=getattr(args, "face_reorder", "bfs"),
         ordering=getattr(args, "ordering", "interleaved"),
         reuse_edge_ids=getattr(args, "reuse_edge_ids", True),
         geom_repr=getattr(args, "geom_repr", "bezier"),
         random_edgeid_start=getattr(args, "random_edgeid_start", True),
+        cache_in_memory=getattr(args, "cache_in_memory", True),
     )
     train_dataset = PackedDataset(dataset_paths.get("train", []), **dataset_kwargs)
 
@@ -91,6 +95,7 @@ def train(args: argparse.Namespace, device: torch.device, rank: int, world_size:
 
     val_loader = None
     if val_paths := dataset_paths.get("val", dataset_paths.get("validation")):
+        val_workers = min(2, args.num_workers)
         val_loader = DataLoader(
             PackedDataset(
                 val_paths,
@@ -101,12 +106,15 @@ def train(args: argparse.Namespace, device: torch.device, rank: int, world_size:
                         "shuffle": False,
                         "caption_dropout_prob": 0.0,
                         "random_rotation_prob": 0.0,
+                        "z_rot_augment": False,
                     }
                 ),
             ),
             batch_size=1,
             collate_fn=collate_packed,
-            pin_memory=True,
+            num_workers=val_workers,
+            pin_memory=args.pin_memory,
+            **({"prefetch_factor": 2, "persistent_workers": True} if val_workers else {}),
         )
 
     # UV-grid geometry representation uses fixed VAE-latent dimensions
@@ -153,6 +161,7 @@ def main():
     parser.add_argument("--data", dest="data_path", type=str, default=None)
     parser.add_argument("--output_dir", type=str, default=None)
     parser.add_argument("--max_steps", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--lr", dest="learning_rate", type=float, default=None)
     parser.add_argument("--resume-from", dest="resume_from_checkpoint", type=str, default=None)
     parser.add_argument(
@@ -161,6 +170,12 @@ def main():
     parser.add_argument(
         "--amp", dest="use_amp", action=argparse.BooleanOptionalAction, default=None
     )
+    parser.add_argument(
+        "--compile", dest="use_compile", action=argparse.BooleanOptionalAction, default=None
+    )
+    parser.add_argument(
+        "--cache", dest="cache_in_memory", action=argparse.BooleanOptionalAction, default=None
+    )
     parser.add_argument("--grad-accum", dest="gradient_accumulation_steps", type=int, default=None)
     cli_args = parser.parse_args()
 
@@ -168,6 +183,13 @@ def main():
     for k, v in vars(cli_args).items():
         if v is not None and k != "config":
             setattr(args, k, v)
+
+    seed = int(getattr(args, "seed", 42))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
     if "LOCAL_RANK" in os.environ:
         dist.init_process_group("nccl")

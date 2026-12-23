@@ -60,6 +60,8 @@ torchrun --standalone --nproc_per_node=4 train.py --config configs/train.yaml
 
 ## Generation
 
+Pretrained unconditional checkpoints are available on [Google Drive](https://drive.google.com/drive/folders/1Nl7gInvXkK4Lh_TTCnHu8gNyXo2D9Vfy).
+
 Generate STEP files in `outputs/steps` from a trained checkpoint:
 
 ```bash

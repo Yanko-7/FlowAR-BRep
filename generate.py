@@ -77,7 +77,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     option("completions-per-prefix", 32, type=int)
     option(
         "complexity",
-        2,
+        0,
         type=int,
         choices=(0, 1, 2, 3),
         help="0: free; 1: 1–15; 2: 16–30; 3: 31+ faces",
@@ -90,14 +90,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     option("geom-endpoint-tol", 0.01, type=float)
     option("geom-budget-edge", 1, type=int)
     option("geom-budget-loop", 1, type=int)
-    option("geom-budget-face", 20, type=int)
+    option("geom-budget-face", 1, type=int)
     option("geom-budget-total-face", 50, type=int)
     option("prompt", help="Text condition for a clip_text checkpoint")
     option(
         "gen-dtype",
-        "fp16",
+        "fp32",
         choices=("fp16", "fp32"),
-        help="Weight precision (CUDA decoding uses bf16 autocast)",
+        help="Weight precision (CUDA decoding uses bf16 autocast; flow heads stay fp32)",
     )
     for name, default, help_text in (
         ("save-res", False, "Save raw tokens and geometry to .res.npz"),
@@ -325,6 +325,8 @@ def run(args, rank, world_size, device):
         raise ValueError("Geometric backtracking requires Bézier geometry")
     dtype = torch.float16 if device.type == "cuda" and args.gen_dtype == "fp16" else torch.float32
     model.to(device=device, dtype=dtype).eval()
+    model.surface_diff_head.float()
+    model.curve_diff_head.float()
     vae = None
     if representation == "uvgrid":
         from flowar.geometry.vae import GeomVAE

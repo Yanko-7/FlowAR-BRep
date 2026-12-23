@@ -7,6 +7,8 @@ data:
   edge_id_range: 150
   random_edgeid_start: true
   random_rotation_prob: 0.0
+  z_rot_augment: false
+  cache_in_memory: true
 model:
   hidden_size: 768
   dropout: 0.2
@@ -44,6 +46,9 @@ training:
   max_val_batches: 50
   use_amp: true
   amp_dtype: bfloat16
+  use_compile: true
+  async_checkpoint: true
+  ema_decay: 0.999
   gradient_accumulation_steps: 1
 diff_head:
   depth: 6
@@ -55,6 +60,7 @@ diff_head:
   batch_mul: 1
   surf_batch_mul: 1
   curv_batch_mul: 1
+  cond_dropout: 0.1
 condition:
   cond_type: null
   cond_num_tokens: 257
@@ -74,5 +80,6 @@ wandb:
   run_name: null
 distributed:
   backend: nccl
+  ddp_bf16_comm: true
   num_workers: 4
   pin_memory: true

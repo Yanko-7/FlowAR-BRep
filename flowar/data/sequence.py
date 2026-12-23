@@ -432,6 +432,146 @@ def arrays_to_sequence(
     return seq
 
 
+def arrays_to_sequence_with_meta(
+    face_controls: np.ndarray,
+    edge_controls: np.ndarray,
+    outer_edge_indices: np.ndarray,
+    face_outer_offsets: np.ndarray,
+    inner_edge_indices: np.ndarray,
+    inner_loop_offsets: np.ndarray,
+    face_inner_offsets: np.ndarray,
+    resolution: int = SPATIAL_RESOLUTION,
+    edge_id_range: int = EDGE_ID_COUNT,
+    complexity_token: int | None = None,
+    bbox_threshold: float = BBOX_THRESHOLD,
+    ordering: str = "interleaved",
+    reuse_edge_ids: bool = True,
+) -> tuple[BRepSequence, np.ndarray, np.ndarray, float]:
+    if ordering != "interleaved":
+        raise ValueError("Only interleaved ordering is supported")
+    if not reuse_edge_ids:
+        raise ValueError("Edge-ID recycling is required")
+    num_faces = len(face_controls)
+    num_edges = len(edge_controls)
+
+    face_norms = [
+        normalize_points_with_bbox(face_controls[i], bbox_threshold) for i in range(num_faces)
+    ]
+    edge_norms = [
+        normalize_points_with_bbox(edge_controls[i], bbox_threshold) for i in range(num_edges)
+    ]
+
+    min_span = float("inf")
+    for _, bb in face_norms:
+        sp = float((bb[3:] - bb[:3]).max())
+        if sp < min_span:
+            min_span = sp
+    for _, bb in edge_norms:
+        sp = float((bb[3:] - bb[:3]).max())
+        if sp < min_span:
+            min_span = sp
+
+    seq = BRepSequence()
+    registry = EdgeRegistry(
+        id_range=edge_id_range,
+        reuse_ids=reuse_edge_ids,
+        random_start=False,
+    )
+    idx = 0
+    raw_bboxes_zyx: list[np.ndarray] = []
+    bbox_pos: list[int] = []
+
+    def emit(token):
+        nonlocal idx
+        seq.text_ids.append(token)
+        seq.text_indexes.append(idx)
+        idx += 1
+
+    def emit_bbox(bbox):
+        bbox_pos.append(len(seq.text_ids))
+        raw_bboxes_zyx.append(np.asarray(bbox, dtype=np.float32).ravel()[[2, 5, 1, 4, 0, 3]])
+        for tok in bbox_to_tokens(bbox, resolution):
+            emit(tok)
+
+    def emit_geom(geom_idx_list, vectors_list, pts):
+        nonlocal idx
+        vectors_list.append(pts.astype(np.float32, copy=False))
+        geom_idx_list.append(idx)
+        idx += 1
+
+    def emit_loop(edge_ids):
+        emit(BRepTokenType.LOOP_START)
+        edge_ids = list(edge_ids)
+        n = len(edge_ids)
+        if n > 1:
+            is_ref = [int(eid) in registry._edge_to_token for eid in edge_ids]
+            if any(is_ref):
+                best_start, best_run = 0, 0
+                for i in range(n):
+                    run = 0
+                    while run < n and is_ref[(i + run) % n]:
+                        run += 1
+                    if run > best_run:
+                        best_run = run
+                        best_start = i
+                edge_ids = edge_ids[best_start:] + edge_ids[:best_start]
+        for eid in edge_ids:
+            is_new, tid = registry.register(int(eid))
+            if is_new:
+                emit(BRepTokenType.EDGE_NEW)
+                emit(edge_id_to_token(tid))
+                if eid < num_edges:
+                    norm_pts, bbox = edge_norms[eid]
+                    emit_bbox(bbox)
+                    emit_geom(seq.curve_geom_indexes, seq.curve_geom_vectors, norm_pts)
+            else:
+                emit(BRepTokenType.EDGE_REF)
+                emit(edge_id_to_token(tid))
+        emit(BRepTokenType.LOOP_END)
+
+    emit(BRepTokenType.BOS)
+    if complexity_token is not None:
+        emit(complexity_token)
+
+    for fi in range(num_faces):
+        norm_pts, bbox = face_norms[fi]
+        emit(BRepTokenType.FACE_START)
+        emit_bbox(bbox)
+        emit_geom(seq.surface_geom_indexes, seq.surface_geom_vectors, norm_pts)
+
+        outer = outer_edge_indices[face_outer_offsets[fi] : face_outer_offsets[fi + 1]]
+        if len(outer) > 0:
+            emit_loop(outer)
+        for j in range(face_inner_offsets[fi], face_inner_offsets[fi + 1]):
+            inner = inner_edge_indices[inner_loop_offsets[j] : inner_loop_offsets[j + 1]]
+            if len(inner) > 0:
+                emit_loop(inner)
+        emit(BRepTokenType.FACE_END)
+
+    emit(BRepTokenType.EOS)
+    seq.total_length = idx
+    seq.text_ids = np.array(seq.text_ids, dtype=np.int64)
+    seq.text_indexes = np.array(seq.text_indexes, dtype=np.int64)
+    seq.position_ids = np.arange(idx, dtype=np.int64)
+    seq.surface_geom_indexes = np.array(seq.surface_geom_indexes, dtype=np.int64)
+    seq.curve_geom_indexes = np.array(seq.curve_geom_indexes, dtype=np.int64)
+    seq.surface_geom_vectors = (
+        np.stack(seq.surface_geom_vectors)
+        if seq.surface_geom_vectors
+        else np.empty((0,), dtype=np.float32)
+    )
+    seq.curve_geom_vectors = (
+        np.stack(seq.curve_geom_vectors)
+        if seq.curve_geom_vectors
+        else np.empty((0,), dtype=np.float32)
+    )
+    bboxes_arr = (
+        np.stack(raw_bboxes_zyx, axis=0) if raw_bboxes_zyx else np.empty((0, 6), dtype=np.float32)
+    )
+    bbox_pos_arr = np.asarray(bbox_pos, dtype=np.int32)
+    return seq, bboxes_arr, bbox_pos_arr, min_span
+
+
 def sequence_to_arrays(seq: BRepSequence, ordering: str = "interleaved") -> tuple[np.ndarray, ...]:
     if ordering != "interleaved":
         raise ValueError("Only interleaved ordering is supported")
@@ -589,6 +729,10 @@ def sort_points_by_corners(points: np.ndarray) -> np.ndarray:
 def normalize_points_with_bbox(
     points: np.ndarray, tol: float = BBOX_THRESHOLD
 ) -> tuple[np.ndarray, np.ndarray]:
+    if not np.isfinite(points).all():
+        raise ValueError("Nonfinite control points detected during normalization")
+    if np.any(points[..., 3] <= 0):
+        raise ValueError("Nonpositive rational weight detected during normalization")
     points = sort_points_by_corners(points)
     xyz, w = points[..., :3], points[..., 3:4]
     w_norm = (w - 1) / (w + 1)
@@ -597,7 +741,7 @@ def normalize_points_with_bbox(
     vmin, vmax = pts_flat.min(0), pts_flat.max(0)
     center = (vmin + vmax) / 2.0
     span = (vmax - vmin).max()
-    if span < tol:
+    if not np.isfinite(span) or span < tol:
         raise ValueError(f"Degenerate geometry with span {span:.6f} detected during normalization")
     scale = 2.0 / span
 

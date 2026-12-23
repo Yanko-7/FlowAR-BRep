@@ -41,6 +41,7 @@ class FlowARBRepConfig:
     diff_batch_mul: int = 1
     diff_surface_batch_mul: int | None = None
     diff_curve_batch_mul: int | None = None
+    diff_cond_dropout: float = 0.0
     cond_type: str | None = None
     cond_num_tokens: int = 257
     cond_freeze_encoder: bool = True
@@ -77,14 +78,23 @@ def _compute_ce_loss(head, states, labels, drop_out=0.2):
     return F.cross_entropy(head(dropped_states), labels, reduction="none")
 
 
-def _compute_diff_loss(head, x, cond, batch_mul: int):
+def _compute_diff_loss(
+    head, x, cond, batch_mul: int, cond_dropout: float = 0.0, return_x_mse: bool = False
+):
+    if cond_dropout > 0.0 and head.training:
+        cond = F.dropout(cond, p=cond_dropout, training=True)
     if x.shape[0] == 0 or batch_mul <= 1:
-        return head(x, cond)
+        return head(x, cond, return_x_mse=return_x_mse) if return_x_mse else head(x, cond)
     # PyTorch native repeat_interleave is cleaner and faster than expand+reshape
-    loss_all = head(
-        x.repeat_interleave(batch_mul, dim=0),
-        cond.repeat_interleave(batch_mul, dim=0),
-    )
+    x_rep = x.repeat_interleave(batch_mul, dim=0)
+    c_rep = cond.repeat_interleave(batch_mul, dim=0)
+    if return_x_mse:
+        loss_all, x_mse_all = head(x_rep, c_rep, return_x_mse=True)
+        return (
+            loss_all.view(x.shape[0], batch_mul, *loss_all.shape[1:]).mean(dim=1),
+            x_mse_all.view(x.shape[0], batch_mul, *x_mse_all.shape[1:]).mean(dim=1),
+        )
+    loss_all = head(x_rep, c_rep)
     return loss_all.view(x.shape[0], batch_mul, *loss_all.shape[1:]).mean(dim=1)
 
 
@@ -171,6 +181,7 @@ class FlowARBRep(nn.Module):
         packed_condition_embed: torch.Tensor | None = None,
         packed_condition_indexes: torch.Tensor | None = None,
         condition_inputs: dict[str, torch.Tensor] | None = None,
+        return_x_mse: bool = False,
     ):
         if condition_inputs is not None:
             if self.cond_adapter is None or packed_condition_embed is not None:
@@ -208,33 +219,53 @@ class FlowARBRep(nn.Module):
         )[0]
 
         ce, surface_loss, curve_loss = None, None, None
+        surface_x_mse, curve_x_mse = None, None
 
         if ce_loss_indexes is not None:
-            ce = _compute_ce_loss(self.text_head, hidden_states[ce_loss_indexes], packed_label_ids)
+            ce = _compute_ce_loss(
+                self.text_head,
+                hidden_states[ce_loss_indexes],
+                packed_label_ids,
+                drop_out=self.config.dropout,
+            )
 
         if (
             surface_loss_indexes is not None
             and packed_surface_vectors is not None
             and surface_loss_indexes.numel() > 0
         ):
-            surface_loss = _compute_diff_loss(
+            surf_out = _compute_diff_loss(
                 self.surface_diff_head,
                 packed_surface_vectors.flatten(1),
                 hidden_states[surface_loss_indexes],
                 self.config.diff_surface_batch_mul,
+                cond_dropout=self.config.diff_cond_dropout,
+                return_x_mse=return_x_mse,
             )
+            if return_x_mse:
+                surface_loss, surface_x_mse = surf_out
+            else:
+                surface_loss = surf_out
 
         if (
             curve_loss_indexes is not None
             and packed_curve_vectors is not None
             and curve_loss_indexes.numel() > 0
         ):
-            curve_loss = _compute_diff_loss(
+            curv_out = _compute_diff_loss(
                 self.curve_diff_head,
                 packed_curve_vectors.flatten(1),
                 hidden_states[curve_loss_indexes],
                 self.config.diff_curve_batch_mul,
+                cond_dropout=self.config.diff_cond_dropout,
+                return_x_mse=return_x_mse,
             )
+            if return_x_mse:
+                curve_loss, curve_x_mse = curv_out
+            else:
+                curve_loss = curv_out
+        if return_x_mse:
+            return ce, surface_loss, curve_loss, surface_x_mse, curve_x_mse
         return ce, surface_loss, curve_loss
 
     def forward(self, **kwargs):
